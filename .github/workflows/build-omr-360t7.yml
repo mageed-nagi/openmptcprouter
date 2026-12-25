@@ -1,0 +1,142 @@
+name: Build OpenMPTCProuter - Qihoo 360T7
+
+on:
+  workflow_dispatch:
+    inputs:
+      omr_branch:
+        description: "Branch in Ysurac/openmptcprouter"
+        required: true
+        default: "master"
+      include_wifi:
+        description: "Include MT7981 Wi-Fi 6 drivers (true/false)"
+        required: true
+        default: "true"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /etc/swapfile /opt/ghc /usr/local/share/boost /usr/local/lib/android
+          df -h
+
+      - name: Checkout OpenMPTCProuter
+        uses: actions/checkout@v4
+        with:
+          repository: Ysurac/openmptcprouter
+          ref: ${{ inputs.omr_branch }}
+          path: omr
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ccache ecj fastjar file g++ gawk gettext git \
+            java-propose-classpath libelf-dev libncurses5-dev libncursesw5-dev \
+            libssl-dev python3 python3-distutils python3-setuptools python3-dev \
+            rsync subversion swig time unzip wget xsltproc zlib1g-dev \
+            curl clang llvm jq zstd
+
+      - name: Cache ccache and downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.ccache
+            omr/dl
+            omr/**/dl
+          key: omr-360t7-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            omr-360t7-${{ runner.os }}-
+
+      - name: Prepare OpenMPTCProuter source & feeds
+        working-directory: omr
+        run: |
+          chmod +x ./build.sh || true
+          # تجهيز مجلد المصدر الخاص بـ OpenWrt داخل مستودع OMR
+          if [ -f "feeds.conf.default" ]; then
+            SRC_DIR="$(pwd)"
+          else
+            # محاولة العثور على مجلد openwrt أو إنشاؤه عبر build.sh لهدف mediatek
+            OMR_TARGET="mediatek" ./build.sh --no-compile || true
+            SRC_DIR=$(find . -maxdepth 3 -name "rules.mk" -printf '%h\n' | head -n 1 || true)
+          fi
+          echo "SRC_DIR=$SRC_DIR" >> "$GITHUB_ENV"
+          test -n "$SRC_DIR"
+
+      - name: Configure Qihoo 360T7 + OpenMPTCProuter packages
+        working-directory: ${{ env.SRC_DIR }}
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+          cat << 'EOF' > .config
+          # Target: Qihoo 360T7 (MediaTek MT7981B / Filogic 820 - Stock OpenWrt Layout)
+          CONFIG_TARGET_mediatek=y
+          CONFIG_TARGET_mediatek_filogic=y
+          CONFIG_TARGET_mediatek_filogic_DEVICE_qihoo_360t7=y
+
+          # Base System & LuCI
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-ssl=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_jq=y
+          CONFIG_PACKAGE_ip-full=y
+          CONFIG_PACKAGE_tcpdump=y
+
+          # VLAN / Multi-WAN support (DSA)
+          CONFIG_PACKAGE_kmod-macvlan=y
+          CONFIG_PACKAGE_kmod-ifb=y
+          CONFIG_PACKAGE_tc-full=y
+
+          # OpenMPTCProuter Core & Bonding Protocols
+          CONFIG_PACKAGE_openmptcprouter=y
+          CONFIG_PACKAGE_openmptcprouter-full=y
+          CONFIG_PACKAGE_luci-app-openmptcprouter=y
+          CONFIG_PACKAGE_openmptcprouter-vps=y
+          CONFIG_PACKAGE_mptcpd=y
+          CONFIG_PACKAGE_shadowsocks-libev-ss-redir=y
+          CONFIG_PACKAGE_shadowsocks-libev-ss-local=y
+          CONFIG_PACKAGE_shadowsocksr-libev-ssr-redir=y
+          CONFIG_PACKAGE_glorytun=y
+          CONFIG_PACKAGE_glorytun-udp=y
+          CONFIG_PACKAGE_v2ray-core=y
+          CONFIG_PACKAGE_kmod-wireguard=y
+          CONFIG_PACKAGE_wireguard-tools=y
+          EOF
+
+          if [ "${{ inputs.include_wifi }}" = "true" ]; then
+            cat << 'EOF' >> .config
+          # MediaTek MT7981 Wi-Fi 6 Support
+          CONFIG_PACKAGE_kmod-mt7915e=y
+          CONFIG_PACKAGE_kmod-mt7981-firmware=y
+          CONFIG_PACKAGE_mt7981-wo-firmware=y
+          CONFIG_PACKAGE_wpad-basic-mbedtls=y
+          EOF
+          fi
+
+          make defconfig
+          # التأكد من أن الهدف لم يُسقط بعد defconfig
+          grep -q "CONFIG_TARGET_mediatek_filogic_DEVICE_qihoo_360t7=y" .config
+
+      - name: Download sources & Compile firmware
+        working-directory: ${{ env.SRC_DIR }}
+        run: |
+          make download -j$(nproc)
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Upload Qihoo 360T7 firmware artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: openmptcprouter-qihoo-360t7-firmware
+          path: |
+            ${{ env.SRC_DIR }}/bin/targets/mediatek/filogic/*qihoo_360t7*
+            ${{ env.SRC_DIR }}/bin/targets/mediatek/filogic/sha256sums
+            ${{ env.SRC_DIR }}/bin/targets/mediatek/filogic/*.manifest
+          if-no-files-found: warn
